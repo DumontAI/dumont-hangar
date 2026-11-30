@@ -1,6 +1,6 @@
 {
   "name": "hangar-mcp-server",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "MCP server for the Dumont Hangar (Plane) instance: reads plus role-gated writes, acting as the logged-in user",
   "bin": {
