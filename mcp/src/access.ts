@@ -83,6 +83,8 @@ export interface AuditRecord {
   readonly outcome: AuditOutcome;
   readonly error_code: string | null;
   readonly latency_ms: number;
+  /** Present (true) when the call returned an earlier identical write instead of writing. */
+  readonly replayed?: true;
 }
 
 export type AuditSink = (record: AuditRecord) => void;

@@ -1,5 +1,4 @@
 import { createHash, createHmac } from "node:crypto";
-import { htmlToText } from "./markup.js";
 import { MIN_TOKEN_LIFETIME_SECONDS } from "./auth.js";
 import { SubjectCache } from "./cache.js";
 import { decodeCursor, encodeCursor, type CursorState } from "./cursor.js";
@@ -34,8 +33,13 @@ type Operation = "read" | "write";
 
 const MAX_LIST_PAGES_PER_CALL = 10;
 const MAX_PROJECT_PAGES = 5;
-const SEARCH_HITS_MAX = 100;
-const COMMENT_REPLAY_WINDOW_MS = 10 * 60 * 1000;
+// Plane cuts the hits at `limit` BEFORE our allowlist filter, so ask for many
+// (the endpoint only reads values(): cheap) and say when even that was cut.
+const SEARCH_HITS_MAX = 500;
+// GETs spent hydrating hits in one call: the Plane rate limit (300/min) is
+// shared by the whole team.
+const SEARCH_HYDRATE_MAX = 20;
+const COMMENT_REPLAY_WINDOW_MS = 2 * 60 * 1000;
 const COMMENT_REPLAY_LOOKBACK = 20;
 const LOOKBACK_TOLERATED = new Set([
   "UPSTREAM_UNAVAILABLE",
@@ -43,8 +47,8 @@ const LOOKBACK_TOLERATED = new Set([
   "UPSTREAM_REQUEST_FAILED",
   "UPSTREAM_NOT_FOUND",
   "UPSTREAM_INVALID_RESPONSE",
-  "UPSTREAM_RATE_LIMITED",
 ]);
+const HYDRATE_SOFT_FAILURES = new Set(["UPSTREAM_RATE_LIMITED", "UPSTREAM_TIMEOUT"]);
 const COMMENT_EXTERNAL_SOURCE = "dumont-hangar-mcp";
 const SEARCH_HYDRATE_CONCURRENCY = 5;
 const PER_PAGE_MAX = 100;
@@ -279,7 +283,7 @@ export class HangarClient {
     const text = query.trim();
     const filters = { ...options.filters, search: text };
     const scope = `search_work_items|${projects.map((project) => project.id).join(",")}|${JSON.stringify(filters)}`;
-    const state = this.initialState("search_work_items", scope, cursor);
+    const state = this.initialState("search_work_items", scope, cursor, 2);
     const byPriority = (records: JsonRecord[]): JsonRecord[] => {
       let out = records;
       if (filters.priority) out = out.filter((record) => stringField(record, "priority") === filters.priority);
@@ -327,29 +331,52 @@ export class HangarClient {
       })
       // Plane gives no order and no offset: sort so the offset cursor is stable.
       .toSorted((x, y) => y.sequence - x.sequence || x.id.localeCompare(y.id));
-    const page = hits.slice(state.offset, state.offset + limit);
+    // Hydrate hit by hit (in small parallel chunks) until the page is full, the
+    // hits run out or SEARCH_HYDRATE_MAX GETs were spent. A rate limit or timeout
+    // after the first records ends the page early, with a cursor at the failure.
     const records: JsonRecord[] = [];
-    for (let index = 0; index < page.length; index += SEARCH_HYDRATE_CONCURRENCY) {
-      // Bounded concurrency keeps one search well under the Plane rate limit.
-      // oxlint-disable-next-line no-await-in-loop
-      const chunk = await Promise.all(
-        page.slice(index, index + SEARCH_HYDRATE_CONCURRENCY).map(async (hit) => {
-          try {
-            return await this.getWorkItemById(hit.projectId, hit.id);
-          } catch (error) {
-            // Deleted or hidden between the search and the read: skip it.
-            if (error instanceof HangarError && error.code === "UPSTREAM_NOT_FOUND") return null;
-            throw error;
-          }
-        })
+    let position = state.offset;
+    let spent = 0;
+    let stopped = false;
+    while (!stopped && position < hits.length && records.length < limit && spent < SEARCH_HYDRATE_MAX) {
+      const size = Math.min(
+        SEARCH_HYDRATE_CONCURRENCY,
+        SEARCH_HYDRATE_MAX - spent,
+        limit - records.length,
+        hits.length - position
       );
-      for (const record of chunk) if (record) records.push(this.markProject(record));
+      const chunk = hits.slice(position, position + size);
+      spent += size;
+      // oxlint-disable-next-line no-await-in-loop
+      const settled = await Promise.allSettled(chunk.map((hit) => this.getWorkItemById(hit.projectId, hit.id)));
+      for (const outcome of settled) {
+        if (outcome.status === "fulfilled") {
+          const record = this.markProject(outcome.value);
+          if (!filters.priority || stringField(record, "priority") === filters.priority) records.push(record);
+          position += 1;
+          continue;
+        }
+        const error: unknown = outcome.reason;
+        // Deleted or hidden between the search and the read: skip it.
+        if (error instanceof HangarError && error.code === "UPSTREAM_NOT_FOUND") {
+          position += 1;
+          continue;
+        }
+        if (error instanceof HangarError && HYDRATE_SOFT_FAILURES.has(error.code) && records.length > 0) {
+          stopped = true;
+          break;
+        }
+        throw error;
+      }
     }
-    const more = hits.length > state.offset + limit;
-    const nextCursor = more
-      ? encodeCursor(this.nextState(state, state.offset + limit, null, 0), this.cursorSecret)
-      : null;
-    return { results: byPriority(records), nextCursor };
+    const nextCursor =
+      position < hits.length ? encodeCursor(this.nextState(state, position, null, 0), this.cursorSecret) : null;
+    const ordered = filters.orderBy ? sortRecords(records, filters.orderBy) : records;
+    return {
+      results: ordered,
+      nextCursor,
+      ...(rawHits.length >= SEARCH_HITS_MAX ? { truncated: true as const } : {}),
+    };
   }
 
   async getWorkItemById(reference: string, workItemId: string): Promise<JsonRecord> {
@@ -665,11 +692,11 @@ export class HangarClient {
 
   /**
    * Posts a comment unless the same author already posted the same text on
-   * this item within COMMENT_REPLAY_WINDOW_MS (then that comment comes back
+   * this item within COMMENT_REPLAY_WINDOW_MS, byte for byte (then that comment comes back
    * with replayed=true). Two layers, like createWorkItem's idempotency key:
    * a look at the newest comments (catches a retry after a timeout whose
    * first attempt was applied, across any window boundary), and an
-   * external_id derived from author + item + text + 10 min bucket, which makes
+   * external_id derived from author + item + text + 2 min bucket, which makes
    * Plane itself answer 409 {"id": <existing>} for a concurrent repeat
    * (IssueCommentListCreateAPIEndpoint.post).
    */
@@ -721,20 +748,13 @@ export class HangarClient {
       { order_by: "-created_at" },
       project.identifier
     );
-    const wanted = htmlToText(commentHtml);
     const cutoff = this.now() - COMMENT_REPLAY_WINDOW_MS;
     return (
       page.results.find((record) => {
         const author = stringField(record, "created_by") ?? stringField(record, "actor");
         const created = Date.parse(stringField(record, "created_at") ?? "");
         const html = stringField(record, "comment_html");
-        return (
-          author?.toLowerCase() === me &&
-          Number.isFinite(created) &&
-          created >= cutoff &&
-          html !== null &&
-          htmlToText(html) === wanted
-        );
+        return author?.toLowerCase() === me && Number.isFinite(created) && created >= cutoff && html === commentHtml;
       }) ?? null
     );
   }
@@ -980,7 +1000,7 @@ export class HangarClient {
     scan: { keep?: (record: JsonRecord) => boolean; perPage?: number; maxPages?: number } = {}
   ): Promise<HangarPage<JsonRecord>> {
     const scope = `${resource}|${project.id}|${JSON.stringify(Object.entries(params).toSorted())}`;
-    let state = this.initialState(resource, scope, cursor);
+    let state = this.initialState(resource, scope, cursor, scan.keep ? 2 : 1);
     const results: JsonRecord[] = [];
     let scanned = 0;
     const maxPages = scan.maxPages ?? MAX_LIST_PAGES_PER_CALL;
@@ -1010,13 +1030,18 @@ export class HangarClient {
       }
       state = this.afterPage(state, page.nextCursor, 1);
     }
-    return { results, nextCursor: this.encodeIfMore(state, 1) };
+    const nextCursor = this.encodeIfMore(state, 1);
+    return {
+      results,
+      nextCursor,
+      ...(scan.keep && results.length === 0 && nextCursor ? { scannedWithoutMatch: true as const } : {}),
+    };
   }
 
-  private initialState(resource: ResourceName, scope: string, cursor?: string): CursorState {
+  private initialState(resource: ResourceName, scope: string, cursor?: string, version: 1 | 2 = 1): CursorState {
     return cursor
-      ? decodeCursor(cursor, this.cursorSecret, resource, scope)
-      : { version: 1, resource, scope, projectIndex: 0, upstreamCursor: null, offset: 0 };
+      ? decodeCursor(cursor, this.cursorSecret, resource, scope, version)
+      : { version, resource, scope, projectIndex: 0, upstreamCursor: null, offset: 0 };
   }
 
   private nextState(

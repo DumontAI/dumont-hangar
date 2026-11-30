@@ -53,13 +53,23 @@ Plane's v1 project list (`GET .../projects/<id>/issues/`) only honours `order_by
   (`GET .../work-items/search/?search=&limit=&project_id=&workspace_search=`): case-insensitive
   "contains" on the **title**, plus the number in the text and the project identifier, limited to
   projects you are an active member of. It does not search descriptions or comments. An exact
-  `ABC-123` is resolved directly. Each hit costs one extra read (at most `limit`, max 50), and the
-  cursor is an offset over at most 100 hits per call. `priority` is applied after reading;
-  `order_by` orders each returned page.
+  `ABC-123` is resolved directly. Plane cuts the hits at `limit` before the project allowlist is
+  applied, so the MCP asks for 500; if Plane still returns 500, the response carries
+  `truncated: true`: refine the query. Each hit costs one extra read and one call reads at most 20
+  (the Plane rate limit, 300/min, is shared by the whole team): `limit` still accepts up to 50, but a
+  page holds at most 20 items, with `next_cursor` for the rest; a short page with `next_cursor` is
+  normal. A Plane 429 or timeout in the middle returns what was read, with a cursor at the first
+  item that failed (a failure on the very first item is returned as the error). `priority` is applied
+  after reading, hydration continues until the page is full or the 20 reads are spent. `order_by`
+  only sorts the items inside the returned page; the order between pages follows the item number
+  (newest first). Cursors of earlier versions are refused with `INVALID_CURSOR` ("start the search
+  again").
 - `hangar_list_work_items` still sends the filters, and also applies `state`, `label`, `assignee`,
   `priority` and `search` (title contains) itself over a bounded scan: at most
   `HANGAR_MAX_SEARCH_PAGES` pages of 100 per call, continued by `next_cursor`. A page of results can
-  therefore be shorter than `limit` while `next_cursor` is still set: keep following it.
+  therefore be shorter than `limit` while `next_cursor` is still set: keep following it. When nothing
+  matched in the pages scanned, the page is empty with `next_cursor` and `scanned_without_match: true`:
+  follow the cursor until it is null.
 - `hangar_list_work_item_comments`: `project` is optional when `work_item` is `ABC-123` (taken from
   the prefix, checked against the allowlist as before); a bare UUID still needs `project`.
 
@@ -79,8 +89,9 @@ Plane's v1 project list (`GET .../projects/<id>/issues/`) only honours `order_by
   fetches the raw stored `description_html` server-side (never returned), and
   PATCHes it back unchanged followed by the new text and one footer. If Hangar
   does not return the stored description, nothing is written.
-- `hangar_add_comment`: `work_item` (and `project` for a UUID), `body` (alias `comment`). Repeating the same
-  text by the same author on the same item within 10 minutes returns the first comment with
+- `hangar_add_comment`: `work_item` (and `project` for a UUID), `body` (alias `comment`; one of the two is
+  required, `body` wins if both are sent). Repeating the identical comment (same HTML, footer included)
+  by the same author on the same item within 2 minutes returns the first comment with
   `idempotent_replay: true` instead of posting again (a look at the newest comments, plus a Plane
   `external_id` that makes a concurrent repeat answer 409 with the existing id).
 

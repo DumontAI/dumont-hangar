@@ -13,7 +13,13 @@ Only additions: every argument and response field of 0.3.0 keeps its name, type 
 - `hangar_list_work_item_comments`: `project` is optional with an `ABC-123` work item.
 - `hangar_add_comment`: `comment` accepted as an alias of `body` (`body` is now optional in the
   schema, one of the two is required); repeats of the same text by the same author on the same item
-  within 10 minutes return the first comment with `idempotent_replay: true`.
+  within 2 minutes (exact HTML, footer included) return the first comment with
+  `idempotent_replay: true`; the audit line gets `replayed: true` (`fields_changed` stays
+  `["comment"]`). A 429 while looking back is returned, not skipped.
+- Search asks Plane for 500 hits (`truncated: true` when even that was cut), reads at most 20 items
+  per call with `next_cursor` for the rest, and survives a 429/timeout mid-page. Search cursors and
+  filtered-list cursors are version 2: older ones get `INVALID_CURSOR`. A filtered list that matched
+  nothing in the pages scanned answers `scanned_without_match: true` with its `next_cursor`.
 - Read text keeps line breaks between blocks (headings, paragraphs, list items, `<br>`): no more
   "Causestamp...". `description` stays a plain-text string.
 - Server `instructions` say what a 401 means: run `dumont-code mcp auth hangar`; there is no token

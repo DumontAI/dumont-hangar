@@ -155,6 +155,7 @@ interface CallAudit {
   project: string | null;
   work_item: string | null;
   fields_changed: string[];
+  replayed?: true;
 }
 
 /**
@@ -235,6 +236,7 @@ export function createHangarServer(
         project: call.project,
         work_item: call.work_item,
         fields_changed: call.fields_changed,
+        ...(call.replayed ? { replayed: true as const } : {}),
         outcome,
         error_code: errorCode,
         latency_ms: Math.round(performance.now() - started),
@@ -287,7 +289,7 @@ export function createHangarServer(
     {
       title: "List Hangar work items",
       description:
-        "List work items of one project you can see, newest first unless order_by says otherwise. state/label accept a UUID or an exact name; assignee accepts a member UUID or exact display name. Text fields are redacted (credentials, emails, IPs) and truncated; never write them back to Hangar.",
+        "List work items of one project you can see, newest first unless order_by says otherwise. With state, label, assignee, priority or search the server scans a bounded number of items per call: a page can come back empty with a next_cursor and scanned_without_match true, which means nothing matched in what was scanned so far; keep following next_cursor until it is null. state/label accept a UUID or an exact name; assignee accepts a member UUID or exact display name. Text fields are redacted (credentials, emails, IPs) and truncated; never write them back to Hangar.",
       inputSchema: z.object({
         ...common,
         project: projectReference,
@@ -318,6 +320,7 @@ export function createHangarServer(
         return {
           results: page.results.map((raw) => sanitizeWorkItem(raw, identifier)),
           next_cursor: page.nextCursor,
+          ...(page.scannedWithoutMatch ? { scanned_without_match: true } : {}),
         };
       })
   );
@@ -351,7 +354,7 @@ export function createHangarServer(
     {
       title: "Search Hangar work items",
       description:
-        "Search work items by text. Omit project to search every project you can see, paging project by project. Text fields are redacted (credentials, emails, IPs) and truncated; never write them back to Hangar.",
+        "Search work item titles by text. Omit project to search every project you can see. A page holds at most 20 items (limit can be up to 50, but the server reads at most 20 items per call to protect the shared Hangar rate limit); follow next_cursor for more, and a short page with next_cursor is normal. Order between pages follows the item number (newest first); order_by only sorts the items inside the returned page. priority filters after reading the items. If truncated is true, Hangar cut the matches off: refine the query. Text fields are redacted (credentials, emails, IPs) and truncated; never write them back to Hangar.",
       inputSchema: z.object({
         ...common,
         query: z.string().trim().min(1).max(256),
@@ -389,7 +392,7 @@ export function createHangarServer(
           const projectId = typeof raw.project === "string" ? raw.project : null;
           return sanitizeWorkItem(raw, projectId ? (identifiers.get(projectId) ?? null) : null);
         });
-        return { results, next_cursor: page.nextCursor };
+        return { results, next_cursor: page.nextCursor, ...(page.truncated ? { truncated: true } : {}) };
       })
   );
 
@@ -701,7 +704,7 @@ export function createHangarServer(
     {
       title: "Comment on a Hangar work item",
       description:
-        "Add a comment as yourself to one work item (like HGR-5, or UUID plus project) in a project where you are a Hangar Member. Requires the hangar_writer role. Markdown or plain text; a '— via MCP' footer is appended. Safe to retry: the same text by you on the same item within about 10 minutes returns the existing comment with idempotent_replay true. Text goes in body (alias: comment).",
+        "Add a comment as yourself to one work item (like HGR-5, or UUID plus project) in a project where you are a Hangar Member. Requires the hangar_writer role. Markdown or plain text; a '— via MCP' footer is appended. Safe to retry after a timeout: the identical comment by you on the same item within 2 minutes returns the existing comment with idempotent_replay true. Text goes in body (alias: comment); one of the two is required, and body wins if both are sent.",
       inputSchema: z.object({
         work_item: workItemReference,
         project: projectReference.optional().describe("Required when work_item is a UUID"),
@@ -711,22 +714,22 @@ export function createHangarServer(
           .min(1)
           .max(20_000)
           .optional()
-          .describe("The comment text (required unless comment is given)"),
-        comment: z.string().trim().min(1).max(20_000).optional().describe("Alias of body"),
+          .describe("The comment text. One of body or comment is required; body wins if both are sent"),
+        comment: z
+          .string()
+          .trim()
+          .min(1)
+          .max(20_000)
+          .optional()
+          .describe("Alias of body (one of body or comment is required)"),
         response_format: common.response_format,
       }),
       outputSchema,
-      // Not strictly idempotent: only a repeat within ~10 minutes is absorbed.
+      // Not strictly idempotent: only an identical repeat within ~2 minutes is absorbed.
       annotations: writeAnnotations(false),
     },
     async (args) =>
       invoke("hangar_add_comment", "write", "Hangar comment added", args.response_format, args, async (call) => {
-        if (args.body !== undefined && args.comment !== undefined && args.body !== args.comment) {
-          throw new HangarError(
-            "INVALID_ARGUMENT",
-            "Pass the text as body (or its alias comment), not both with different text"
-          );
-        }
         const text = args.body ?? args.comment;
         if (text === undefined) throw new HangarError("INVALID_ARGUMENT", "body is required (alias: comment)");
         const target = await client.workItemForWrite(args.work_item, args.project);
@@ -734,7 +737,7 @@ export function createHangarServer(
         call.work_item = workItemIdentifier(target.record, target.project.identifier) ?? target.id;
         call.fields_changed = ["comment"];
         const { record, replayed } = await client.addComment(target.project, target.id, htmlWithFooter(text));
-        if (replayed) call.fields_changed = [];
+        if (replayed) call.replayed = true;
         return { ...sanitizeComment(record), work_item: call.work_item, idempotent_replay: replayed };
       })
   );

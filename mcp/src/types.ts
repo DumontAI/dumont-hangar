@@ -87,6 +87,10 @@ export interface UpstreamCaller {
 export interface HangarPage<T> {
   readonly results: T[];
   readonly nextCursor: string | null;
+  /** Search: Plane returned as many hits as asked for, so more may exist. */
+  readonly truncated?: true;
+  /** Filtered list: nothing matched in the pages scanned; follow the cursor. */
+  readonly scannedWithoutMatch?: true;
 }
 
 export class HangarError extends Error {
