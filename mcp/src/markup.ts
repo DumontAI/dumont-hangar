@@ -246,7 +246,7 @@ export function appendWithFooter(existingHtml: string, text: string): string {
 
 /**
  * Stored Hangar HTML -> plain text for the read tools. Block ends (p, h1-h6,
- * li, blockquote, pre, ul/ol, div) and <br> become a line break, so a heading
+ * li, blockquote, pre, div) and <br> become a line break, so a heading
  * no longer runs into the next paragraph ("<h3>Cause</h3><p>x</p>" reads
  * "Cause\nx", not "Causex"). Tags are dropped, the few entities Plane emits
  * are decoded, and runs of blank lines collapse to one blank line.
@@ -255,7 +255,7 @@ export function htmlToText(value: string): string {
   return value
     .replace(/<\/(p|h[1-6])>\s*<\/li>/gi, "</$1>")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(?:p|h[1-6]|li|blockquote|pre|ul|ol|div|tr)\s*>/gi, "\n")
+    .replace(/<\/(?:p|h[1-6]|li|blockquote|pre|div|tr)\s*>/gi, "\n")
     .replace(/<[^>]*>/g, "")
     .replace(/&nbsp;/gi, " ")
     .replace(/&lt;/gi, "<")
