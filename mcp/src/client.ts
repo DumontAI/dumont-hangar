@@ -1,4 +1,5 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import { htmlToText } from "./markup.js";
 import { MIN_TOKEN_LIFETIME_SECONDS } from "./auth.js";
 import { SubjectCache } from "./cache.js";
 import { decodeCursor, encodeCursor, type CursorState } from "./cursor.js";
@@ -33,12 +34,26 @@ type Operation = "read" | "write";
 
 const MAX_LIST_PAGES_PER_CALL = 10;
 const MAX_PROJECT_PAGES = 5;
+const SEARCH_HITS_MAX = 100;
+const COMMENT_REPLAY_WINDOW_MS = 10 * 60 * 1000;
+const COMMENT_REPLAY_LOOKBACK = 20;
+const LOOKBACK_TOLERATED = new Set([
+  "UPSTREAM_UNAVAILABLE",
+  "UPSTREAM_TIMEOUT",
+  "UPSTREAM_REQUEST_FAILED",
+  "UPSTREAM_NOT_FOUND",
+  "UPSTREAM_INVALID_RESPONSE",
+  "UPSTREAM_RATE_LIMITED",
+]);
+const COMMENT_EXTERNAL_SOURCE = "dumont-hangar-mcp";
+const SEARCH_HYDRATE_CONCURRENCY = 5;
 const PER_PAGE_MAX = 100;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const PROJECT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WORK_ITEM_IDENTIFIER = /^([A-Z][A-Z0-9]{1,9})-([0-9]{1,10})$/;
 const UPSTREAM_CURSOR = /^[A-Za-z0-9:._-]{1,256}$/;
 const PRIORITIES = new Set(["urgent", "high", "medium", "low", "none"]);
+const PRIORITY_RANK: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3, none: 4 };
 const ORDER_BY = new Set(["created_at", "-created_at", "updated_at", "-updated_at", "priority", "-priority"]);
 
 const PROJECT_UUID_KEY = "__hangar_project_uuid";
@@ -219,9 +234,35 @@ export class HangarClient {
   ): Promise<HangarPage<JsonRecord>> {
     const project = await this.resolveProject(reference);
     const params = await this.workItemParams(project, filters);
-    return this.listProjectScoped("work_items", `/projects/${project.id}/issues/`, limit, cursor, project, params);
+    // Plane's v1 list (IssueListCreateAPIEndpoint.get) only honours order_by,
+    // per_page, cursor, fields, expand and external_id/external_source: it
+    // silently ignores state, labels, assignees, priority and search. The
+    // params above are still sent (harmless, and they start working if the
+    // fork ever honours them); the filters are applied here, over a bounded
+    // scan (maxSearchPages pages of 100 per call, continued by next_cursor).
+    const keep = workItemMatcher(params);
+    return this.listProjectScoped(
+      "work_items",
+      `/projects/${project.id}/issues/`,
+      limit,
+      cursor,
+      project,
+      params,
+      keep ? { keep, perPage: PER_PAGE_MAX, maxPages: this.config.maxSearchPages } : {}
+    );
   }
 
+  /**
+   * Text search. Plane's project list ignores `search`, so this uses the
+   * dedicated endpoint (IssueSearchEndpoint, `GET .../work-items/search/`
+   * with search, limit, project_id, workspace_search): case-insensitive
+   * "contains" on the title, the sequence number found in the text and the
+   * project identifier, limited to projects the caller is an active member
+   * of. It answers only name/id/sequence/project, so each hit is read with
+   * one GET (at most `limit` <= 50). An exact IDENTIFIER-N is resolved
+   * directly. The endpoint has no paging: the cursor is an offset into the
+   * (newest first) hits of one call, capped at SEARCH_HITS_MAX.
+   */
   async searchWorkItems(
     query: string,
     limit: number,
@@ -235,42 +276,80 @@ export class HangarClient {
         "No Hangar project is visible to you through this MCP; ask for a hangar.project.<identifier>.member role in Dumont Auth"
       );
     }
-    const filters = { ...options.filters, search: query };
+    const text = query.trim();
+    const filters = { ...options.filters, search: text };
     const scope = `search_work_items|${projects.map((project) => project.id).join(",")}|${JSON.stringify(filters)}`;
-    let state = this.initialState("search_work_items", scope, cursor);
-    const results: JsonRecord[] = [];
-    let scanned = 0;
-    while (results.length < limit && state.projectIndex < projects.length && scanned < this.config.maxSearchPages) {
-      const project = projects[state.projectIndex]!;
-      const params: Record<string, string> = { search: query };
-      if (filters.priority) params.priority = filters.priority;
-      if (filters.orderBy) params.order_by = filters.orderBy;
-      // Sequential pagination: each page needs the previous cursor.
-      // oxlint-disable-next-line no-await-in-loop
-      const page = await this.requestPage(
-        `/projects/${project.id}/issues/`,
-        limit,
-        state.upstreamCursor,
-        params,
-        project.identifier
-      );
-      scanned += 1;
-      const visible = page.results
-        .filter((record) => this.matchesProject(record, project))
-        .map((record) => this.markProject(record));
-      const selected = visible.slice(state.offset, state.offset + (limit - results.length));
-      results.push(...selected);
-      const offsetAfter = state.offset + selected.length;
-      if (results.length >= limit) {
-        const hasSamePage = offsetAfter < visible.length;
-        const continuation = hasSamePage
-          ? this.nextState(state, offsetAfter, state.upstreamCursor, state.projectIndex)
-          : this.afterPage(state, page.nextCursor, projects.length);
-        return { results, nextCursor: this.encodeIfMore(continuation, projects.length) };
+    const state = this.initialState("search_work_items", scope, cursor);
+    const byPriority = (records: JsonRecord[]): JsonRecord[] => {
+      let out = records;
+      if (filters.priority) out = out.filter((record) => stringField(record, "priority") === filters.priority);
+      if (filters.orderBy) out = sortRecords(out, filters.orderBy);
+      return out;
+    };
+    const inScope = (record: JsonRecord): boolean => {
+      const projectId = stringField(record, "project");
+      return projectId !== null && projects.some((project) => project.id === projectId.toLowerCase());
+    };
+
+    const exact = WORK_ITEM_IDENTIFIER.test(text.toUpperCase());
+    if (exact && state.offset === 0) {
+      try {
+        const record = await this.getWorkItemByIdentifier(text);
+        if (inScope(record)) return { results: byPriority([record]), nextCursor: null };
+      } catch (error) {
+        if (!(error instanceof HangarError) || !["UPSTREAM_NOT_FOUND", "PROJECT_NOT_ALLOWED"].includes(error.code)) {
+          throw error;
+        }
       }
-      state = this.afterPage(state, page.nextCursor, projects.length);
     }
-    return { results, nextCursor: this.encodeIfMore(state, projects.length) };
+
+    const params: Record<string, string> = {
+      search: text.slice(0, 256),
+      limit: String(SEARCH_HITS_MAX),
+      workspace_search: options.project ? "false" : "true",
+    };
+    if (options.project) params.project_id = projects[0]!.id;
+    const payload = await this.request<JsonRecord>(
+      "/work-items/search/",
+      params,
+      options.project ? projects[0]!.identifier : undefined
+    );
+    const rawHits = Array.isArray(payload.issues) ? payload.issues : [];
+    const hits = rawHits
+      .flatMap((value) => {
+        const hit = asRecord(value);
+        const id = hit ? stringField(hit, "id") : null;
+        const projectId = hit ? stringField(hit, "project_id") : null;
+        const sequence = hit && typeof hit.sequence_id === "number" ? hit.sequence_id : 0;
+        if (!id || !PROJECT_UUID.test(id) || !projectId) return [];
+        if (!projects.some((project) => project.id === projectId.toLowerCase())) return [];
+        return [{ id: id.toLowerCase(), projectId: projectId.toLowerCase(), sequence }];
+      })
+      // Plane gives no order and no offset: sort so the offset cursor is stable.
+      .toSorted((x, y) => y.sequence - x.sequence || x.id.localeCompare(y.id));
+    const page = hits.slice(state.offset, state.offset + limit);
+    const records: JsonRecord[] = [];
+    for (let index = 0; index < page.length; index += SEARCH_HYDRATE_CONCURRENCY) {
+      // Bounded concurrency keeps one search well under the Plane rate limit.
+      // oxlint-disable-next-line no-await-in-loop
+      const chunk = await Promise.all(
+        page.slice(index, index + SEARCH_HYDRATE_CONCURRENCY).map(async (hit) => {
+          try {
+            return await this.getWorkItemById(hit.projectId, hit.id);
+          } catch (error) {
+            // Deleted or hidden between the search and the read: skip it.
+            if (error instanceof HangarError && error.code === "UPSTREAM_NOT_FOUND") return null;
+            throw error;
+          }
+        })
+      );
+      for (const record of chunk) if (record) records.push(this.markProject(record));
+    }
+    const more = hits.length > state.offset + limit;
+    const nextCursor = more
+      ? encodeCursor(this.nextState(state, state.offset + limit, null, 0), this.cursorSecret)
+      : null;
+    return { results: byPriority(records), nextCursor };
   }
 
   async getWorkItemById(reference: string, workItemId: string): Promise<JsonRecord> {
@@ -584,16 +663,80 @@ export class HangarClient {
     return response.json;
   }
 
-  async addComment(project: ProjectRecord, workItemId: string, commentHtml: string): Promise<JsonRecord> {
+  /**
+   * Posts a comment unless the same author already posted the same text on
+   * this item within COMMENT_REPLAY_WINDOW_MS (then that comment comes back
+   * with replayed=true). Two layers, like createWorkItem's idempotency key:
+   * a look at the newest comments (catches a retry after a timeout whose
+   * first attempt was applied, across any window boundary), and an
+   * external_id derived from author + item + text + 10 min bucket, which makes
+   * Plane itself answer 409 {"id": <existing>} for a concurrent repeat
+   * (IssueCommentListCreateAPIEndpoint.post).
+   */
+  async addComment(
+    project: ProjectRecord,
+    workItemId: string,
+    commentHtml: string
+  ): Promise<{ record: JsonRecord; replayed: boolean }> {
     const id = validId(workItemId, "work_item_id");
-    const response = await this.write(
-      "POST",
-      `/projects/${project.id}/issues/${encodeURIComponent(id)}/comments/`,
-      { comment_html: commentHtml },
-      project
-    );
+    const base = `/projects/${project.id}/issues/${encodeURIComponent(id)}/comments/`;
+    const body: JsonRecord = { comment_html: commentHtml };
+    try {
+      const me = await this.currentUserId();
+      const existing = await this.recentSameComment(project, base, commentHtml, me);
+      if (existing) return { record: existing, replayed: true };
+      const bucket = Math.floor(this.now() / COMMENT_REPLAY_WINDOW_MS);
+      const digest = createHash("sha256").update(`${id}\u0000${commentHtml}`).digest("hex").slice(0, 32);
+      body.external_source = COMMENT_EXTERNAL_SOURCE;
+      body.external_id = `${me}:${bucket}:${digest}`;
+    } catch (error) {
+      // The look-back is an extra safety net: when Hangar cannot answer it
+      // (not a credential problem), post as before, without dedupe.
+      if (!(error instanceof HangarError) || !LOOKBACK_TOLERATED.has(error.code)) throw error;
+    }
+    const response = await this.write("POST", base, body, project, [409]);
+    if (response.status === 409) {
+      const existing = stringField(response.json, "id");
+      if (!existing || !PROJECT_UUID.test(existing)) {
+        throw new HangarError("UPSTREAM_CONFLICT", "Hangar reported a conflicting comment without its id");
+      }
+      const record = await this.request<JsonRecord>(`${base}${encodeURIComponent(existing)}/`, {}, project.identifier);
+      this.assertRecordProject(record, project);
+      return { record, replayed: true };
+    }
     this.assertRecordProject(response.json, project);
-    return response.json;
+    return { record: response.json, replayed: false };
+  }
+
+  private async recentSameComment(
+    project: ProjectRecord,
+    base: string,
+    commentHtml: string,
+    me: string
+  ): Promise<JsonRecord | null> {
+    const page = await this.requestPage(
+      base,
+      COMMENT_REPLAY_LOOKBACK,
+      null,
+      { order_by: "-created_at" },
+      project.identifier
+    );
+    const wanted = htmlToText(commentHtml);
+    const cutoff = this.now() - COMMENT_REPLAY_WINDOW_MS;
+    return (
+      page.results.find((record) => {
+        const author = stringField(record, "created_by") ?? stringField(record, "actor");
+        const created = Date.parse(stringField(record, "created_at") ?? "");
+        const html = stringField(record, "comment_html");
+        return (
+          author?.toLowerCase() === me &&
+          Number.isFinite(created) &&
+          created >= cutoff &&
+          html !== null &&
+          htmlToText(html) === wanted
+        );
+      }) ?? null
+    );
   }
 
   /**
@@ -833,18 +976,28 @@ export class HangarClient {
     limit: number,
     cursor: string | undefined,
     project: ProjectRecord,
-    params: Record<string, string> = {}
+    params: Record<string, string> = {},
+    scan: { keep?: (record: JsonRecord) => boolean; perPage?: number; maxPages?: number } = {}
   ): Promise<HangarPage<JsonRecord>> {
     const scope = `${resource}|${project.id}|${JSON.stringify(Object.entries(params).toSorted())}`;
     let state = this.initialState(resource, scope, cursor);
     const results: JsonRecord[] = [];
     let scanned = 0;
-    while (results.length < limit && scanned < MAX_LIST_PAGES_PER_CALL && state.projectIndex < 1) {
+    const maxPages = scan.maxPages ?? MAX_LIST_PAGES_PER_CALL;
+    while (results.length < limit && scanned < maxPages && state.projectIndex < 1) {
       // Sequential pagination: each page needs the previous cursor.
       // oxlint-disable-next-line no-await-in-loop
-      const page = await this.requestPage(path, limit, state.upstreamCursor, params, project.identifier);
+      const page = await this.requestPage(
+        path,
+        scan.perPage ?? limit,
+        state.upstreamCursor,
+        params,
+        project.identifier
+      );
       scanned += 1;
-      const visible = page.results.filter((record) => this.matchesProject(record, project));
+      const visible = page.results.filter(
+        (record) => this.matchesProject(record, project) && (scan.keep ? scan.keep(record) : true)
+      );
       const selected = visible.slice(state.offset, state.offset + (limit - results.length));
       results.push(...selected.map((record) => this.markProject(record)));
       const offsetAfter = state.offset + selected.length;
@@ -1070,6 +1223,55 @@ export class HangarClient {
       throw new HangarError("UPSTREAM_RESPONSE_TOO_LARGE", "Hangar response exceeded the configured safety limit");
     }
   }
+}
+
+function sortRecords(records: JsonRecord[], orderBy: string): JsonRecord[] {
+  const descending = orderBy.startsWith("-");
+  const key = descending ? orderBy.slice(1) : orderBy;
+  const rank = (record: JsonRecord): number | string => {
+    if (key === "priority") return PRIORITY_RANK[stringField(record, "priority") ?? "none"] ?? 4;
+    return stringField(record, key) ?? "";
+  };
+  const sorted = records.toSorted((x, y) => {
+    const a = rank(x);
+    const b = rank(y);
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  return descending ? sorted.toReversed() : sorted;
+}
+
+/**
+ * Client-side filter for the list params Plane ignores. `params` holds the
+ * already resolved ids (comma separated for state/labels). Returns null when
+ * nothing needs filtering.
+ */
+function idList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === "string").map((v) => v.toLowerCase())
+    : [];
+}
+
+function workItemMatcher(params: Record<string, string>): ((record: JsonRecord) => boolean) | null {
+  const states = params.state ? new Set(params.state.split(",").map((id) => id.toLowerCase())) : null;
+  const labels = params.labels ? new Set(params.labels.split(",").map((id) => id.toLowerCase())) : null;
+  const assignee = params.assignees ? params.assignees.toLowerCase() : null;
+  const priority = params.priority ?? null;
+  const search = params.search ? params.search.toLowerCase() : null;
+  if (!states && !labels && !assignee && !priority && !search) return null;
+  return (record) => {
+    if (states) {
+      const state = stringField(record, "state");
+      if (!state || !states.has(state.toLowerCase())) return false;
+    }
+    if (labels && !idList(record.label_ids ?? record.labels).some((id) => labels.has(id))) return false;
+    if (assignee && !idList(record.assignee_ids ?? record.assignees).includes(assignee)) return false;
+    if (priority && stringField(record, "priority") !== priority) return false;
+    if (search) {
+      const name = stringField(record, "name")?.toLowerCase() ?? "";
+      if (!name.includes(search)) return false;
+    }
+    return true;
+  };
 }
 
 /** Error bodies are parsed only to read `error_code`; they are never echoed. */

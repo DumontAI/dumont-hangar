@@ -15,6 +15,8 @@ export const HGR_WORK_ITEM = {
   description_html: "<p>Remote MCP for Hangar</p>",
   priority: "high",
   state: "state-1",
+  labels: ["label-1"],
+  assignees: ["user-1"],
   created_at: "2026-09-23T23:44:47.990877Z",
   updated_at: "2026-09-23T23:44:48.020362Z",
 };

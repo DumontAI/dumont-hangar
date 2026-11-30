@@ -130,6 +130,12 @@ function failure(error: unknown) {
   };
 }
 
+/** "HGR-7" -> "HGR"; anything else (UUID, bare number) -> null. */
+function projectOfIdentifier(workItem: string): string | null {
+  const match = /^([A-Za-z][A-Za-z0-9]{1,9})-\d{1,10}$/.exec(workItem.trim());
+  return match ? match[1]!.toUpperCase() : null;
+}
+
 function stringsOf(value: unknown, out: string[] = []): string[] {
   if (typeof value === "string") out.push(value);
   else if (Array.isArray(value)) for (const item of value) stringsOf(item, out);
@@ -165,10 +171,10 @@ export function createHangarServer(
   const audit = context.audit ?? stderrAuditSink;
 
   const server = new McpServer(
-    { name: "hangar-mcp-server", version: "0.3.0" },
+    { name: "hangar-mcp-server", version: "0.3.1" },
     {
       instructions:
-        "Hangar (Plane) triage as the logged-in user: read projects, work items, comments, states, labels and members; create and update work items and add comments (needs the hangar_writer role, and Member access to the project in Hangar). Your own Hangar permissions apply. Deletes are not available. Descriptions are never replaced, only appended to. Read text is redacted and truncated: never write it back. Hangar records you as the author and a '— via MCP' footer marks the text; text that looks like a credential is refused.",
+        "Hangar (Plane) triage as the logged-in user: read projects, work items, comments, states, labels and members; create and update work items and add comments (needs the hangar_writer role, and Member access to the project in Hangar). Your own Hangar permissions apply. Deletes are not available. Descriptions are never replaced, only appended to. Read text is redacted and truncated: never write it back. Hangar records you as the author and a '— via MCP' footer marks the text; text that looks like a credential is refused. Search matches work item titles (substring, case-insensitive), not descriptions; an exact identifier like HGR-5 is resolved directly. Work items can be passed as IDENTIFIER-N without project. If a call fails with a 401 (or the server asks you to authenticate), the person must run `dumont-code mcp auth hangar` to log in again: there is no token to paste and no ssh route for this.",
     }
   );
 
@@ -395,7 +401,9 @@ export function createHangarServer(
         "List comments of one work item (UUID or IDENTIFIER-N). Text fields are redacted (credentials, emails, IPs) and truncated; never write them back to Hangar.",
       inputSchema: z.object({
         ...common,
-        project: projectReference,
+        project: projectReference
+          .optional()
+          .describe("Optional when work_item is IDENTIFIER-N (taken from its prefix)"),
         work_item: workItemReference,
       }),
       outputSchema,
@@ -409,7 +417,14 @@ export function createHangarServer(
         args.response_format,
         args,
         async () => {
-          const page = await client.listComments(args.project, args.work_item, args.limit, args.cursor);
+          const project = args.project ?? projectOfIdentifier(args.work_item);
+          if (!project) {
+            throw new HangarError(
+              "INVALID_ARGUMENT",
+              "Pass project together with a work item UUID, or use IDENTIFIER-N"
+            );
+          }
+          const page = await client.listComments(project, args.work_item, args.limit, args.cursor);
           return {
             results: page.results.map(sanitizeComment),
             next_cursor: page.nextCursor,
@@ -686,24 +701,41 @@ export function createHangarServer(
     {
       title: "Comment on a Hangar work item",
       description:
-        "Add a comment as yourself to one work item (like HGR-5, or UUID plus project) in a project where you are a Hangar Member. Requires the hangar_writer role. Markdown or plain text; a '— via MCP' footer is appended.",
+        "Add a comment as yourself to one work item (like HGR-5, or UUID plus project) in a project where you are a Hangar Member. Requires the hangar_writer role. Markdown or plain text; a '— via MCP' footer is appended. Safe to retry: the same text by you on the same item within about 10 minutes returns the existing comment with idempotent_replay true. Text goes in body (alias: comment).",
       inputSchema: z.object({
         work_item: workItemReference,
         project: projectReference.optional().describe("Required when work_item is a UUID"),
-        body: z.string().trim().min(1).max(20_000),
+        body: z
+          .string()
+          .trim()
+          .min(1)
+          .max(20_000)
+          .optional()
+          .describe("The comment text (required unless comment is given)"),
+        comment: z.string().trim().min(1).max(20_000).optional().describe("Alias of body"),
         response_format: common.response_format,
       }),
       outputSchema,
+      // Not strictly idempotent: only a repeat within ~10 minutes is absorbed.
       annotations: writeAnnotations(false),
     },
     async (args) =>
       invoke("hangar_add_comment", "write", "Hangar comment added", args.response_format, args, async (call) => {
+        if (args.body !== undefined && args.comment !== undefined && args.body !== args.comment) {
+          throw new HangarError(
+            "INVALID_ARGUMENT",
+            "Pass the text as body (or its alias comment), not both with different text"
+          );
+        }
+        const text = args.body ?? args.comment;
+        if (text === undefined) throw new HangarError("INVALID_ARGUMENT", "body is required (alias: comment)");
         const target = await client.workItemForWrite(args.work_item, args.project);
         call.project = target.project.identifier;
         call.work_item = workItemIdentifier(target.record, target.project.identifier) ?? target.id;
         call.fields_changed = ["comment"];
-        const comment = await client.addComment(target.project, target.id, htmlWithFooter(args.body));
-        return { ...sanitizeComment(comment), work_item: call.work_item };
+        const { record, replayed } = await client.addComment(target.project, target.id, htmlWithFooter(text));
+        if (replayed) call.fields_changed = [];
+        return { ...sanitizeComment(record), work_item: call.work_item, idempotent_replay: replayed };
       })
   );
 
