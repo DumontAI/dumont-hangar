@@ -4,7 +4,11 @@ import type { JsonRecord } from "./types.js";
 const EMAIL = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const SENSITIVE_KEY =
-  /(?:authorization|cookie|token|password|secret|dsn|api[-_]?key|connection|string|payload|body|query|email|username|phone|ip(?:_address)?)/i;
+  /(?:authorization|cookie|token|password|secret|dsn|api[-_]?key|connection|string|payload|body|query|email|username|phone)/i;
+// "ip" is too short to match inside words ("equipment", "description"): it counts
+// only as a whole word (ip, client_ip, ip_address) or a camelCase tail (clientIp).
+const IP_KEY = /(?:^|[^A-Za-z])[Ii][Pp](?:_address)?(?![A-Za-z])|[a-z](?:Ip|IP)(?:Address)?(?![a-z])/;
+const isSensitiveKey = (name: string): boolean => SENSITIVE_KEY.test(name) || IP_KEY.test(name);
 const PROJECT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function valueEnd(value: string, start: number): number {
@@ -51,7 +55,7 @@ function redactAssignments(value: string): string {
   while ((match = key.exec(value))) {
     const keyText = match[0];
     const keyName = keyText.match(/[A-Za-z0-9_.-]+/)?.[0] ?? "";
-    if (!SENSITIVE_KEY.test(keyName)) continue;
+    if (!isSensitiveKey(keyName)) continue;
     const start = match.index + keyText.length;
     result += value.slice(last, start);
     const end = valueEnd(value, start);

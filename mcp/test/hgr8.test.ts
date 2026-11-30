@@ -2,7 +2,7 @@ import { InMemoryTransport, type JSONRPCMessage } from "@modelcontextprotocol/se
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { HangarClient } from "../src/client.js";
-import { sanitizeComment } from "../src/redaction.js";
+import { redactText, sanitizeComment } from "../src/redaction.js";
 import { createHangarServer } from "../src/tools.js";
 import { PROJECT_HGR, ME_USER_ID, WRITER, callerFor, jsonResponse, testConfig } from "./fixtures.js";
 
@@ -824,5 +824,23 @@ describe("HGR-8 tools", () => {
     expect(text).toContain("dumont-code mcp auth hangar");
     expect(text).toContain("401");
     expect(text).toMatch(/no token/);
+  });
+});
+
+describe("read redaction keys", () => {
+  const phrase =
+    'Validar o vinculo "assigned equipment": todo equipment apontado por um driver precisa existir como registro.';
+
+  it("leaves natural text after a quoted key with a space alone", () => {
+    expect(redactText(phrase)).toBe(phrase);
+  });
+
+  it("still redacts real sensitive keys, including ip keys", () => {
+    expect(redactText('{"password": abc} x')).not.toContain("abc");
+    expect(redactText("token=xyz rest")).not.toContain("xyz");
+    expect(redactText("authorization: Bearer abc.def.ghi")).not.toContain("abc.def");
+    expect(redactText("client_ip: secretvalue")).not.toContain("secretvalue");
+    expect(redactText("clientIp=hidden1")).not.toContain("hidden1");
+    expect(redactText("ip: hidden2")).not.toContain("hidden2");
   });
 });
