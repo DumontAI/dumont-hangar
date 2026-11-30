@@ -5,10 +5,18 @@ const EMAIL = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const SENSITIVE_KEY =
   /(?:authorization|cookie|token|password|secret|dsn|api[-_]?key|connection|string|payload|body|query|email|username|phone)/i;
-// "ip" is too short to match inside words ("equipment", "description"): it counts
-// only as a whole word (ip, client_ip, ip_address) or a camelCase tail (clientIp).
-const IP_KEY = /(?:^|[^A-Za-z])[Ii][Pp](?:_address)?(?![A-Za-z])|[a-z](?:Ip|IP)(?:Address)?(?![a-z])/;
-const isSensitiveKey = (name: string): boolean => SENSITIVE_KEY.test(name) || IP_KEY.test(name);
+// "ip" is too short to match inside words ("equipment", "description", "zip"):
+// the key is split into words (separators and camelCase) and one word must be
+// ip, ip4/ip6, ipv4/ipv6, ipaddr or ipaddress (ip_address, clientIp, IPAddress).
+const IP_WORD = /^ip(?:v?[46]|addr(?:ess)?)?$/;
+const keyWords = (name: string): string[] =>
+  name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+const isSensitiveKey = (name: string): boolean =>
+  SENSITIVE_KEY.test(name) || keyWords(name).some((word) => IP_WORD.test(word));
 const PROJECT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function valueEnd(value: string, start: number): number {
