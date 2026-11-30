@@ -1,9 +1,22 @@
+import { htmlToText } from "./markup.js";
 import type { JsonRecord } from "./types.js";
 
 const EMAIL = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const SENSITIVE_KEY =
-  /(?:authorization|cookie|token|password|secret|dsn|api[-_]?key|connection|string|payload|body|query|email|username|phone|ip(?:_address)?)/i;
+  /(?:authorization|cookie|token|password|secret|dsn|api[-_]?key|connection|string|payload|body|query|email|username|phone)/i;
+// "ip" is too short to match inside words ("equipment", "description", "zip"):
+// the key is split into words (separators and camelCase) and one word must be
+// ip, ip4/ip6, ipv4/ipv6, ipaddr or ipaddress (ip_address, clientIp, IPAddress).
+const IP_WORD = /^ip(?:v?[46]|addr(?:ess)?)?$/;
+const keyWords = (name: string): string[] =>
+  name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+const isSensitiveKey = (name: string): boolean =>
+  SENSITIVE_KEY.test(name) || keyWords(name).some((word) => IP_WORD.test(word));
 const PROJECT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function valueEnd(value: string, start: number): number {
@@ -50,7 +63,7 @@ function redactAssignments(value: string): string {
   while ((match = key.exec(value))) {
     const keyText = match[0];
     const keyName = keyText.match(/[A-Za-z0-9_.-]+/)?.[0] ?? "";
-    if (!SENSITIVE_KEY.test(keyName)) continue;
+    if (!isSensitiveKey(keyName)) continue;
     const start = match.index + keyText.length;
     result += value.slice(last, start);
     const end = valueEnd(value, start);
@@ -206,21 +219,6 @@ export function recordProjectId(raw: JsonRecord): string | null {
 function stringArray(value: unknown, max = 50): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string").slice(0, max);
-}
-
-function htmlToText(value: string): string {
-  return value
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }
 
 export function textBody(raw: JsonRecord, ...keys: string[]): string | null {

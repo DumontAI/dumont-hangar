@@ -1,5 +1,34 @@
 # Hangar MCP changelog
 
+## 0.3.1 — HGR-8: search that searches, filters that filter
+
+Only additions: every argument and response field of 0.3.0 keeps its name, type and meaning.
+
+- `hangar_search_work_items` finally matches text. It used `search` on the project list, which
+  Plane ignores (that is why every query returned the same items). It now calls Plane's
+  `work-items/search/` endpoint (title contains), resolves an exact `ABC-123` directly, and
+  returns `[]` when nothing matches. See README "Search, filters and identifiers".
+- `hangar_list_work_items`: `state`, `assignee`, `label`, `priority` and `search` were ignored by
+  Plane; they are now applied by the MCP over a bounded scan (`HANGAR_MAX_SEARCH_PAGES` x 100).
+- `hangar_list_work_item_comments`: `project` is optional with an `ABC-123` work item.
+- `hangar_add_comment`: `comment` accepted as an alias of `body` (`body` is now optional in the
+  schema, one of the two is required); repeats of the same text by the same author on the same item
+  within 2 minutes (exact HTML, footer included) return the first comment with
+  `idempotent_replay: true`; the audit line gets `replayed: true` (`fields_changed` stays
+  `["comment"]`). A 429 while looking back is returned, not skipped.
+- Search asks Plane for 500 hits (`truncated: true` when even that was cut), reads at most 20 items
+  per call with `next_cursor` for the rest, and survives a 429/timeout mid-page. Search cursors and
+  filtered-list cursors are version 2: older ones get `INVALID_CURSOR`. A filtered list that matched
+  nothing in the pages scanned answers `scanned_without_match: true` with its `next_cursor`.
+- Read text keeps line breaks between blocks (headings, paragraphs, list items, `<br>`): no more
+  "Causestamp...". `description` stays a plain-text string.
+- Server `instructions` say what a 401 means: run `dumont-code mcp auth hangar`; there is no token
+  to paste and no ssh route.
+- No timeout change: the MCP's upstream timeout (`HANGAR_TIMEOUT_MS`, 7500 ms) and Caddy (no
+  timeout on `/mcp`) were not the source of the reported "operation timed out"; the server logged
+  no `UPSTREAM_TIMEOUT` since 20/11. The wording is not produced by this server (its own timeout
+  error says "Hangar did not respond before the timeout"), so it comes from the client side.
+
 ## 0.3.0 — the MCP acts as the logged-in user (not deployed yet)
 
 Needs the Hangar (Plane fork) side first: API v1 accepting

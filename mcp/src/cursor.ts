@@ -5,7 +5,7 @@ const PREFIX = "hmc1.";
 const MAX_CURSOR_LENGTH = 2048;
 
 export interface CursorState {
-  readonly version: 1;
+  readonly version: 1 | 2;
   readonly resource: ResourceName;
   readonly scope: string;
   readonly projectIndex: number;
@@ -22,7 +22,20 @@ export function encodeCursor(state: CursorState, secret: string): string {
   return `${PREFIX}${payload}.${sign(payload, secret)}`;
 }
 
-export function decodeCursor(value: string, secret: string, resource: ResourceName, scope: string): CursorState {
+export const STALE_CURSOR_MESSAGE = "cursor from an older server version; start the search again";
+
+/**
+ * `version` is the cursor version this call issues. Cursors of searches and
+ * filtered lists are version 2 (their paging changed in HGR-8); a version 1
+ * cursor for the same resource and scope is refused loudly, never reused.
+ */
+export function decodeCursor(
+  value: string,
+  secret: string,
+  resource: ResourceName,
+  scope: string,
+  version: 1 | 2 = 1
+): CursorState {
   if (!value.startsWith(PREFIX) || value.length > MAX_CURSOR_LENGTH) {
     throw new HangarError("INVALID_CURSOR", "The pagination cursor is invalid");
   }
@@ -37,10 +50,18 @@ export function decodeCursor(value: string, secret: string, resource: ResourceNa
   if (expectedBytes.length !== actualBytes.length || !timingSafeEqual(expectedBytes, actualBytes)) {
     throw new HangarError("INVALID_CURSOR", "The pagination cursor is invalid");
   }
+  let decoded: Partial<CursorState>;
   try {
-    const decoded = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as Partial<CursorState>;
+    decoded = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as Partial<CursorState>;
+  } catch {
+    throw new HangarError("INVALID_CURSOR", "The pagination cursor is invalid");
+  }
+  if (decoded.version === 1 && version === 2 && decoded.resource === resource && decoded.scope === scope) {
+    throw new HangarError("INVALID_CURSOR", STALE_CURSOR_MESSAGE);
+  }
+  try {
     if (
-      decoded.version !== 1 ||
+      decoded.version !== version ||
       decoded.resource !== resource ||
       decoded.scope !== scope ||
       !Number.isInteger(decoded.projectIndex) ||
