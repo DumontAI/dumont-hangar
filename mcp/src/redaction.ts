@@ -1,3 +1,4 @@
+import { htmlToText } from "./markup.js";
 import type { JsonRecord } from "./types.js";
 
 const EMAIL = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
@@ -206,21 +207,6 @@ export function recordProjectId(raw: JsonRecord): string | null {
 function stringArray(value: unknown, max = 50): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string").slice(0, max);
-}
-
-function htmlToText(value: string): string {
-  return value
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }
 
 export function textBody(raw: JsonRecord, ...keys: string[]): string | null {
