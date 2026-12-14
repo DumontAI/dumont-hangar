@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   knip:
-    uses: DumontAI/dumont-ci/.github/workflows/knip.yml@v1
+    uses: DumontAI/dumont-ci/.github/workflows/knip.yml@9416a7df293a157934cf6c8a5c7d4c825dca770f # v1.1.0
     with:
       strict: false
       install-command: pnpm install --frozen-lockfile
