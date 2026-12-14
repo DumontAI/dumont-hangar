@@ -13,6 +13,6 @@ permissions:
 
 jobs:
   scan:
-    uses: DumontAI/dumont-ci/.github/workflows/dependency-scan.yml@32c5ee34941a5a3d80d12d305d951687656d1c8a # v1
+    uses: DumontAI/dumont-ci/.github/workflows/dependency-scan.yml@9416a7df293a157934cf6c8a5c7d4c825dca770f # v1.1.0
     with:
       fail-on: none
